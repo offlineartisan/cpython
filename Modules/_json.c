@@ -20,6 +20,57 @@
 #include "pycore_unicodeobject.h" // _PyUnicode_CheckConsistency()
 
 #include <stdbool.h>              // bool
+#include <stdint.h>               // uint64_t
+#include <string.h>               // memcpy
+
+#if defined(__GNUC__) || defined(__clang__)
+#  define _JSON_HAVE_CTZ 1
+#elif defined(_MSC_VER)
+#  include <intrin.h>
+#  define _JSON_HAVE_CTZ 1
+#else
+#  define _JSON_HAVE_CTZ 0
+#endif
+
+#if _JSON_HAVE_CTZ && PY_LITTLE_ENDIAN && \
+    (defined(__SSE2__) || (defined(_MSC_VER) && defined(_M_X64) && !defined(_M_ARM64EC)))
+#  include <emmintrin.h>
+#  define _JSON_USE_SSE2 1
+#elif _JSON_HAVE_CTZ && PY_LITTLE_ENDIAN && \
+    defined(__aarch64__) && defined(__ARM_NEON)
+#  include <arm_neon.h>
+#  define _JSON_USE_NEON 1
+#elif _JSON_HAVE_CTZ && PY_LITTLE_ENDIAN && (SIZEOF_SIZE_T == 8)
+#  define _JSON_USE_SWAR 1
+#endif
+
+#if defined(_JSON_USE_SSE2)
+static inline unsigned int
+json_ctz32(unsigned int mask)
+{
+    assert(mask != 0);
+#if defined(__GNUC__) || defined(__clang__)
+    return (unsigned int)__builtin_ctz(mask);
+#else
+    unsigned long pos;
+    _BitScanForward(&pos, (unsigned long)mask);
+    return (unsigned int)pos;
+#endif
+}
+#elif defined(_JSON_USE_NEON) || defined(_JSON_USE_SWAR)
+static inline unsigned int
+json_ctz64(uint64_t mask)
+{
+    assert(mask != 0);
+#if defined(__GNUC__) || defined(__clang__)
+    return (unsigned int)__builtin_ctzll((unsigned long long)mask);
+#else
+    unsigned long pos;
+    _BitScanForward64(&pos, (unsigned __int64)mask);
+    return (unsigned int)pos;
+#endif
+}
+#endif
 
 #include "clinic/_json.c.h"
 
@@ -468,6 +519,309 @@ _build_rval_index_tuple(PyObject *rval, Py_ssize_t idx) {
     return _PyTuple_FromPairSteal(rval, pyidx);
 }
 
+/*
+ * Find the smallest index `next` in `[end, len)` where `data[next]` is '"',
+ * '\\', or (when `strict` is non-zero) a control character `<= 0x1f`, returning
+ * `len` if none is found.
+ *
+ * Constant derivations for vector/SWAR control-character checks:
+ *   - For any unsigned code point c of width W >= 8 bits,
+ *     `(c & ~(W-bit)0x1f) == 0` holds iff `0 <= c <= 0x1f`, because the low 5
+ *     bits hold values 0..31 and clearing them yields 0 iff all higher bits are 0.
+ *   - In 64-bit SWAR (little-endian), for each byte b in [0, 255]:
+ *     `(b - 0x20) & ~b & 0x80` has bit 7 set iff b < 0x20 (for b in 0..31,
+ *     b - 0x20 wraps to 0xe0..0xff and ~b is 0xe0..0xff; for b in 32..127,
+ *     b - 0x20 is 0x00..0x5f; for b in 128..255, ~b has bit 7 clear).
+ *     Combined with Mycroft's `(x - 0x01) & ~x & 0x80` zero-byte test on
+ *     `w ^ (0x0101... * '"')` and `w ^ (0x0101... * '\\')`, the lowest set bit
+ *     of the OR of the three masks occurs in the first matching byte lane
+ *     (lanes below it never borrow out).
+ */
+static inline Py_ssize_t
+scan_plain_1byte(const Py_UCS1 *data, Py_ssize_t next, Py_ssize_t len, int strict)
+{
+#if defined(_JSON_USE_SSE2)
+    const __m128i v_quote = _mm_set1_epi8('"');
+    const __m128i v_bslash = _mm_set1_epi8('\\');
+    if (strict) {
+        const __m128i v_ctrl_mask = _mm_set1_epi8((char)0xe0);
+        const __m128i v_zero = _mm_setzero_si128();
+        while (len - next >= 16) {
+            __m128i chunk = _mm_loadu_si128((const __m128i *)(data + next));
+            __m128i eq_q = _mm_cmpeq_epi8(chunk, v_quote);
+            __m128i eq_b = _mm_cmpeq_epi8(chunk, v_bslash);
+            __m128i is_ctrl = _mm_cmpeq_epi8(_mm_and_si128(chunk, v_ctrl_mask), v_zero);
+            __m128i bad = _mm_or_si128(_mm_or_si128(eq_q, eq_b), is_ctrl);
+            unsigned int mask = (unsigned int)_mm_movemask_epi8(bad);
+            if (mask != 0) {
+                return next + (Py_ssize_t)json_ctz32(mask);
+            }
+            next += 16;
+        }
+    }
+    else {
+        while (len - next >= 16) {
+            __m128i chunk = _mm_loadu_si128((const __m128i *)(data + next));
+            __m128i eq_q = _mm_cmpeq_epi8(chunk, v_quote);
+            __m128i eq_b = _mm_cmpeq_epi8(chunk, v_bslash);
+            __m128i bad = _mm_or_si128(eq_q, eq_b);
+            unsigned int mask = (unsigned int)_mm_movemask_epi8(bad);
+            if (mask != 0) {
+                return next + (Py_ssize_t)json_ctz32(mask);
+            }
+            next += 16;
+        }
+    }
+#elif defined(_JSON_USE_NEON)
+    const uint8x16_t v_quote = vdupq_n_u8('"');
+    const uint8x16_t v_bslash = vdupq_n_u8('\\');
+    if (strict) {
+        const uint8x16_t v_ctrl = vdupq_n_u8(0x20);
+        while (len - next >= 16) {
+            uint8x16_t chunk = vld1q_u8(data + next);
+            uint8x16_t bad = vorrq_u8(
+                vorrq_u8(vceqq_u8(chunk, v_quote), vceqq_u8(chunk, v_bslash)),
+                vcltq_u8(chunk, v_ctrl));
+            uint64_t mask = vget_lane_u64(
+                vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(bad), 4)), 0);
+            if (mask != 0) {
+                return next + (Py_ssize_t)(json_ctz64(mask) >> 2);
+            }
+            next += 16;
+        }
+    }
+    else {
+        while (len - next >= 16) {
+            uint8x16_t chunk = vld1q_u8(data + next);
+            uint8x16_t bad = vorrq_u8(vceqq_u8(chunk, v_quote), vceqq_u8(chunk, v_bslash));
+            uint64_t mask = vget_lane_u64(
+                vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(bad), 4)), 0);
+            if (mask != 0) {
+                return next + (Py_ssize_t)(json_ctz64(mask) >> 2);
+            }
+            next += 16;
+        }
+    }
+#elif defined(_JSON_USE_SWAR)
+    const uint64_t ones = UINT64_C(0x0101010101010101);
+    const uint64_t highs = UINT64_C(0x8080808080808080);
+    const uint64_t v_quote = ones * (uint64_t)'"';
+    const uint64_t v_bslash = ones * (uint64_t)'\\';
+    if (strict) {
+        const uint64_t v_ctrl = ones * UINT64_C(0x20);
+        while (len - next >= 8) {
+            uint64_t w;
+            memcpy(&w, data + next, sizeof(w));
+            uint64_t q = w ^ v_quote;
+            uint64_t b = w ^ v_bslash;
+            uint64_t m = (((q - ones) & ~q) |
+                          ((b - ones) & ~b) |
+                          ((w - v_ctrl) & ~w)) & highs;
+            if (m != 0) {
+                return next + (Py_ssize_t)(json_ctz64(m) >> 3);
+            }
+            next += 8;
+        }
+    }
+    else {
+        while (len - next >= 8) {
+            uint64_t w;
+            memcpy(&w, data + next, sizeof(w));
+            uint64_t q = w ^ v_quote;
+            uint64_t b = w ^ v_bslash;
+            uint64_t m = (((q - ones) & ~q) | ((b - ones) & ~b)) & highs;
+            if (m != 0) {
+                return next + (Py_ssize_t)(json_ctz64(m) >> 3);
+            }
+            next += 8;
+        }
+    }
+#endif
+    if (strict) {
+        for (; next < len; next++) {
+            Py_UCS1 d = data[next];
+            if (d == '"' || d == '\\' || d <= 0x1f) {
+                return next;
+            }
+        }
+    }
+    else {
+        for (; next < len; next++) {
+            Py_UCS1 d = data[next];
+            if (d == '"' || d == '\\') {
+                return next;
+            }
+        }
+    }
+    return len;
+}
+
+static inline Py_ssize_t
+scan_plain_2byte(const Py_UCS2 *data, Py_ssize_t next, Py_ssize_t len, int strict)
+{
+#if defined(_JSON_USE_SSE2)
+    const __m128i v_quote = _mm_set1_epi16('"');
+    const __m128i v_bslash = _mm_set1_epi16('\\');
+    if (strict) {
+        const __m128i v_ctrl_mask = _mm_set1_epi16((short)0xffe0);
+        const __m128i v_zero = _mm_setzero_si128();
+        while (len - next >= 8) {
+            __m128i chunk = _mm_loadu_si128((const __m128i *)(data + next));
+            __m128i eq_q = _mm_cmpeq_epi16(chunk, v_quote);
+            __m128i eq_b = _mm_cmpeq_epi16(chunk, v_bslash);
+            __m128i is_ctrl = _mm_cmpeq_epi16(_mm_and_si128(chunk, v_ctrl_mask), v_zero);
+            __m128i bad = _mm_or_si128(_mm_or_si128(eq_q, eq_b), is_ctrl);
+            unsigned int mask = (unsigned int)_mm_movemask_epi8(bad);
+            if (mask != 0) {
+                return next + (Py_ssize_t)(json_ctz32(mask) >> 1);
+            }
+            next += 8;
+        }
+    }
+    else {
+        while (len - next >= 8) {
+            __m128i chunk = _mm_loadu_si128((const __m128i *)(data + next));
+            __m128i eq_q = _mm_cmpeq_epi16(chunk, v_quote);
+            __m128i eq_b = _mm_cmpeq_epi16(chunk, v_bslash);
+            __m128i bad = _mm_or_si128(eq_q, eq_b);
+            unsigned int mask = (unsigned int)_mm_movemask_epi8(bad);
+            if (mask != 0) {
+                return next + (Py_ssize_t)(json_ctz32(mask) >> 1);
+            }
+            next += 8;
+        }
+    }
+#elif defined(_JSON_USE_NEON)
+    const uint16x8_t v_quote = vdupq_n_u16('"');
+    const uint16x8_t v_bslash = vdupq_n_u16('\\');
+    if (strict) {
+        const uint16x8_t v_ctrl = vdupq_n_u16(0x20);
+        while (len - next >= 8) {
+            uint16x8_t chunk = vld1q_u16(data + next);
+            uint16x8_t bad = vorrq_u16(
+                vorrq_u16(vceqq_u16(chunk, v_quote), vceqq_u16(chunk, v_bslash)),
+                vcltq_u16(chunk, v_ctrl));
+            uint64_t mask = vget_lane_u64(vreinterpret_u64_u8(vmovn_u16(bad)), 0);
+            if (mask != 0) {
+                return next + (Py_ssize_t)(json_ctz64(mask) >> 3);
+            }
+            next += 8;
+        }
+    }
+    else {
+        while (len - next >= 8) {
+            uint16x8_t chunk = vld1q_u16(data + next);
+            uint16x8_t bad = vorrq_u16(vceqq_u16(chunk, v_quote), vceqq_u16(chunk, v_bslash));
+            uint64_t mask = vget_lane_u64(vreinterpret_u64_u8(vmovn_u16(bad)), 0);
+            if (mask != 0) {
+                return next + (Py_ssize_t)(json_ctz64(mask) >> 3);
+            }
+            next += 8;
+        }
+    }
+#endif
+    if (strict) {
+        for (; next < len; next++) {
+            Py_UCS2 d = data[next];
+            if (d == '"' || d == '\\' || d <= 0x1f) {
+                return next;
+            }
+        }
+    }
+    else {
+        for (; next < len; next++) {
+            Py_UCS2 d = data[next];
+            if (d == '"' || d == '\\') {
+                return next;
+            }
+        }
+    }
+    return len;
+}
+
+static inline Py_ssize_t
+scan_plain_4byte(const Py_UCS4 *data, Py_ssize_t next, Py_ssize_t len, int strict)
+{
+#if defined(_JSON_USE_SSE2)
+    const __m128i v_quote = _mm_set1_epi32('"');
+    const __m128i v_bslash = _mm_set1_epi32('\\');
+    if (strict) {
+        const __m128i v_ctrl_mask = _mm_set1_epi32((int)0xffffffe0U);
+        const __m128i v_zero = _mm_setzero_si128();
+        while (len - next >= 4) {
+            __m128i chunk = _mm_loadu_si128((const __m128i *)(data + next));
+            __m128i eq_q = _mm_cmpeq_epi32(chunk, v_quote);
+            __m128i eq_b = _mm_cmpeq_epi32(chunk, v_bslash);
+            __m128i is_ctrl = _mm_cmpeq_epi32(_mm_and_si128(chunk, v_ctrl_mask), v_zero);
+            __m128i bad = _mm_or_si128(_mm_or_si128(eq_q, eq_b), is_ctrl);
+            unsigned int mask = (unsigned int)_mm_movemask_epi8(bad);
+            if (mask != 0) {
+                return next + (Py_ssize_t)(json_ctz32(mask) >> 2);
+            }
+            next += 4;
+        }
+    }
+    else {
+        while (len - next >= 4) {
+            __m128i chunk = _mm_loadu_si128((const __m128i *)(data + next));
+            __m128i eq_q = _mm_cmpeq_epi32(chunk, v_quote);
+            __m128i eq_b = _mm_cmpeq_epi32(chunk, v_bslash);
+            __m128i bad = _mm_or_si128(eq_q, eq_b);
+            unsigned int mask = (unsigned int)_mm_movemask_epi8(bad);
+            if (mask != 0) {
+                return next + (Py_ssize_t)(json_ctz32(mask) >> 2);
+            }
+            next += 4;
+        }
+    }
+#elif defined(_JSON_USE_NEON)
+    const uint32x4_t v_quote = vdupq_n_u32('"');
+    const uint32x4_t v_bslash = vdupq_n_u32('\\');
+    if (strict) {
+        const uint32x4_t v_ctrl = vdupq_n_u32(0x20);
+        while (len - next >= 4) {
+            uint32x4_t chunk = vld1q_u32(data + next);
+            uint32x4_t bad = vorrq_u32(
+                vorrq_u32(vceqq_u32(chunk, v_quote), vceqq_u32(chunk, v_bslash)),
+                vcltq_u32(chunk, v_ctrl));
+            uint64_t mask = vget_lane_u64(vreinterpret_u64_u16(vmovn_u32(bad)), 0);
+            if (mask != 0) {
+                return next + (Py_ssize_t)(json_ctz64(mask) >> 4);
+            }
+            next += 4;
+        }
+    }
+    else {
+        while (len - next >= 4) {
+            uint32x4_t chunk = vld1q_u32(data + next);
+            uint32x4_t bad = vorrq_u32(vceqq_u32(chunk, v_quote), vceqq_u32(chunk, v_bslash));
+            uint64_t mask = vget_lane_u64(vreinterpret_u64_u16(vmovn_u32(bad)), 0);
+            if (mask != 0) {
+                return next + (Py_ssize_t)(json_ctz64(mask) >> 4);
+            }
+            next += 4;
+        }
+    }
+#endif
+    if (strict) {
+        for (; next < len; next++) {
+            Py_UCS4 d = data[next];
+            if (d == '"' || d == '\\' || d <= 0x1f) {
+                return next;
+            }
+        }
+    }
+    else {
+        for (; next < len; next++) {
+            Py_UCS4 d = data[next];
+            if (d == '"' || d == '\\') {
+                return next;
+            }
+        }
+    }
+    return len;
+}
+
 static PyObject *
 scanstring_unicode(PyObject *pystr, Py_ssize_t end, int strict, Py_ssize_t *next_end_ptr)
 {
@@ -498,23 +852,23 @@ scanstring_unicode(PyObject *pystr, Py_ssize_t end, int strict, Py_ssize_t *next
     }
     while (1) {
         /* Find the end of the string or the next escape */
-        Py_UCS4 c;
-        {
-            // Use tight scope variable to help register allocation.
-            Py_UCS4 d = 0;
-            for (next = end; next < len; next++) {
-                d = PyUnicode_READ(kind, buf, next);
-                if (d == '"' || d == '\\') {
-                    break;
-                }
-                if (d <= 0x1f && strict) {
-                    raise_errmsg("Invalid control character at", pystr, next);
-                    goto bail;
-                }
-            }
-            c = d;
+        if (kind == PyUnicode_1BYTE_KIND) {
+            next = scan_plain_1byte((const Py_UCS1 *)buf, end, len, strict);
+        }
+        else if (kind == PyUnicode_2BYTE_KIND) {
+            next = scan_plain_2byte((const Py_UCS2 *)buf, end, len, strict);
+        }
+        else {
+            assert(kind == PyUnicode_4BYTE_KIND);
+            next = scan_plain_4byte((const Py_UCS4 *)buf, end, len, strict);
         }
 
+        if (next == len) {
+            raise_errmsg("Unterminated string starting at", pystr, begin);
+            goto bail;
+        }
+
+        Py_UCS4 c = PyUnicode_READ(kind, buf, next);
         if (c == '"') {
             // Fast path for simple case.
             if (writer == NULL) {
@@ -522,14 +876,16 @@ scanstring_unicode(PyObject *pystr, Py_ssize_t end, int strict, Py_ssize_t *next
                 if (ret == NULL) {
                     goto bail;
                 }
-                *next_end_ptr = next + 1;;
+                *next_end_ptr = next + 1;
                 return ret;
             }
         }
         else if (c != '\\') {
-            raise_errmsg("Unterminated string starting at", pystr, begin);
+            assert(c <= 0x1f && strict);
+            raise_errmsg("Invalid control character at", pystr, next);
             goto bail;
-        } else if (writer == NULL) {
+        }
+        else if (writer == NULL) {
             writer = PyUnicodeWriter_Create(0);
             if (writer == NULL) {
                 goto bail;
