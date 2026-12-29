@@ -149,6 +149,101 @@ class TestScanstring:
         with self.assertRaises(OverflowError):
             self.json.decoder.scanstring("xxx", sys.maxsize+1)
 
+    def test_chunk_boundaries_1byte(self):
+        scanstring = self.json.decoder.scanstring
+        # Cover every lane offset across 8/16/32-byte chunk boundaries,
+        # unaligned starts, high Latin-1 bytes (0x80..0xff), and tails.
+        for pad in ('a', '\x7f', '\x80', '\x9f', '\xa2', '\xdc', '\xff'):
+            for pos in (0, 1, 7, 8, 15, 16, 17, 31, 32, 33):
+                prefix = pad * pos
+                suffix = pad * 20
+                # Closing quote at pos
+                s = f'"{prefix}"{suffix}'
+                self.assertEqual(scanstring(s, 1, True), (prefix, pos + 2))
+                self.assertEqual(scanstring(s, 1, False), (prefix, pos + 2))
+                # Backslash escape at pos
+                s_esc = f'"{prefix}\\n{suffix}"'
+                self.assertEqual(scanstring(s_esc, 1, True),
+                                 (prefix + '\n' + suffix, len(s_esc)))
+                self.assertEqual(scanstring(s_esc, 1, False),
+                                 (prefix + '\n' + suffix, len(s_esc)))
+                # Control chars at pos (0x00, 0x0a, 0x1f) rejected in strict
+                # mode at exact pos, accepted in non-strict mode
+                for ctrl in ('\x00', '\n', '\x1f'):
+                    s_ctrl = f'"{prefix}{ctrl}{suffix}"'
+                    with self.assertRaises(self.JSONDecodeError) as cm:
+                        scanstring(s_ctrl, 1, True)
+                    self.assertEqual(cm.exception.pos, pos + 1)
+                    self.assertEqual(scanstring(s_ctrl, 1, False),
+                                     (prefix + ctrl + suffix, len(s_ctrl)))
+                # Unterminated string of length pos
+                with self.assertRaises(self.JSONDecodeError) as cm:
+                    scanstring(f'"{prefix}', 1, True)
+                self.assertEqual(cm.exception.pos, 0)
+                with self.assertRaises(self.JSONDecodeError) as cm:
+                    scanstring(f'"{prefix}', 1, False)
+                self.assertEqual(cm.exception.pos, 0)
+
+        # Unaligned start indices across chunk boundaries
+        for start in range(1, 20):
+            lead = 'x' * (start - 1) + '"'
+            for n in (0, 1, 7, 8, 15, 16, 17, 32):
+                s = lead + ('b' * n) + '"' + ('z' * 20)
+                self.assertEqual(scanstring(s, start, True), ('b' * n, start + n + 1))
+
+        # Earliest special character within a single 16-byte chunk wins
+        s_q_before_ctrl = '"' + ('a' * 5) + '"' + '\x01' + ('a' * 20) + '"'
+        self.assertEqual(scanstring(s_q_before_ctrl, 1, True), ('a' * 5, 7))
+        s_ctrl_before_q = '"' + ('a' * 5) + '\x1f' + '"' + ('a' * 20)
+        with self.assertRaises(self.JSONDecodeError) as cm:
+            scanstring(s_ctrl_before_q, 1, True)
+        self.assertEqual(cm.exception.pos, 6)
+        self.assertEqual(scanstring(s_ctrl_before_q, 1, False), ('a' * 5 + '\x1f', 8))
+        s_bs_before_ctrl = '"' + ('a' * 4) + '\\"' + '\x00' + ('a' * 20) + '"'
+        with self.assertRaises(self.JSONDecodeError) as cm:
+            scanstring(s_bs_before_ctrl, 1, True)
+        self.assertEqual(cm.exception.pos, 7)
+
+    def test_chunk_boundaries_2byte_and_4byte(self):
+        scanstring = self.json.decoder.scanstring
+        # Include code points whose low/high bytes match '"' (0x22), '\\' (0x5c),
+        # or 0x00 to ensure byte-level false positives never occur on UCS-2/UCS-4.
+        cases = [
+            ('\u4e2d', ('\u0100', '\u011f', '\u0122', '\u015c', '\u2200', '\u5c00', '\uffff')),
+            ('\U0001f600', ('\U00010000', '\U0001001f', '\U00010022', '\U0001005c', '\U0010ffff')),
+        ]
+        for pad, decoys in cases:
+            # Decoy characters must never terminate or fail scanning
+            decoy_str = ''.join(decoys) * 4
+            s_decoy = f'"{decoy_str}"' + (pad * 12)
+            self.assertEqual(scanstring(s_decoy, 1, True), (decoy_str, len(decoy_str) + 2))
+            self.assertEqual(scanstring(s_decoy, 1, False), (decoy_str, len(decoy_str) + 2))
+
+            for pos in (0, 1, 3, 4, 7, 8, 9, 15, 16, 17):
+                prefix = pad * pos
+                suffix = pad * 12
+                s = f'"{prefix}"{suffix}'
+                self.assertEqual(scanstring(s, 1, True), (prefix, pos + 2))
+                self.assertEqual(scanstring(s, 1, False), (prefix, pos + 2))
+
+                s_esc = f'"{prefix}\\t{suffix}"'
+                self.assertEqual(scanstring(s_esc, 1, True),
+                                 (prefix + '\t' + suffix, len(s_esc)))
+                self.assertEqual(scanstring(s_esc, 1, False),
+                                 (prefix + '\t' + suffix, len(s_esc)))
+
+                for ctrl in ('\x00', '\x1f'):
+                    s_ctrl = f'"{prefix}{ctrl}{suffix}"'
+                    with self.assertRaises(self.JSONDecodeError) as cm:
+                        scanstring(s_ctrl, 1, True)
+                    self.assertEqual(cm.exception.pos, pos + 1)
+                    self.assertEqual(scanstring(s_ctrl, 1, False),
+                                     (prefix + ctrl + suffix, len(s_ctrl)))
+
+                with self.assertRaises(self.JSONDecodeError) as cm:
+                    scanstring(f'"{prefix}', 1, True)
+                self.assertEqual(cm.exception.pos, 0)
+
 
 class TestPyScanstring(TestScanstring, PyTest): pass
 class TestCScanstring(TestScanstring, CTest): pass
